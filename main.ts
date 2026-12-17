@@ -1,178 +1,102 @@
-// Bulk IBAN mod-97 validator: single byte pass, head-last deferred reduction.
-import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+// Bulk IBAN checksum validator (ISO 13616 mod-97), single byte pass.
+// Reads the sole .in file under MAKEFUN_INPUT_DIR (default /input) and
+// writes the matching .out file under MAKEFUN_OUTPUT_DIR (default /output).
+// Per line: spaces are skipped and a-z upper-cased on the fly. The first
+// four characters are folded into a 6-digit prefix value (two letters as
+// 10-35, then the two check digits); the remaining characters stream into
+// a running remainder. The rearranged number is suffix-then-prefix, so
+// the final check is (suffixRem * 10^6 + prefix) mod 97 === 1, and
+// 10^6 mod 97 = 27. Any line that breaks the pattern (bad leading
+// letters, non-digit check digits, a non-alphanumeric later, or a 35th
+// character) is INVALID at once and the rest of the line is skipped.
+import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
 
-const files = readdirSync('/input');
-if (files.length > 0) {
-  const file = files[0];
-  const input = readFileSync('/input/' + file);
-  const len = input.length;
+const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-  let out = Buffer.allocUnsafe(Math.max(len * 12 + 128, 1048576));
-  let outPos = 0;
+let name = '';
+for (const entry of readdirSync(inDir)) {
+  if (entry.endsWith('.in')) { name = entry; break; }
+}
+if (!name) name = readdirSync(inDir)[0];
+const data = readFileSync(inDir + '/' + name);
+const outName = name.endsWith('.in') ? name.slice(0, -3) + '.out' : name + '.out';
 
-  const T_TYPE = new Int8Array(256);
-  const T_VAL = new Int8Array(256);
-  const T_MULT = new Int8Array(256);
+// Output is 9 or 11 bytes per line; start generously and grow if a file
+// of mostly empty lines ever needs more room than the input occupied.
+let cap = data.length + 65536;
+let out = Buffer.allocUnsafe(cap);
+let o = 0;
+const n = data.length;
+let i = 0;
 
-  for (let i = 0; i < 256; i++) {
-    T_TYPE[i] = -1;
-    T_VAL[i] = -1;
-    T_MULT[i] = 10;
-  }
+while (i < n) {
+  let pos = 0;      // non-space characters seen on this line
+  let c0 = 88;      // 'X'
+  let c1 = 88;      // 'X'
+  let prefix = 0;   // first four chars expanded to six digits
+  let rem = 0;      // running value of chars from position 4 on
+  let bad = 0;
 
-  for (let c = 48; c <= 57; c++) {
-    T_TYPE[c] = 0; // digit
-    T_VAL[c] = c - 48;
-    T_MULT[c] = 10;
-  }
+  while (i < n) {
+    let b = data[i++];
+    if (b === 10) break;                 // LF ends the line
+    if (b === 32) continue;              // spaces are stripped
+    if (b >= 97 && b <= 122) b -= 32;    // a-z -> A-Z
 
-  for (let c = 65; c <= 90; c++) {
-    T_TYPE[c] = 1; // upper letter
-    T_VAL[c] = c - 55;
-    T_MULT[c] = 100;
-  }
-
-  for (let c = 97; c <= 122; c++) {
-    T_TYPE[c] = 1; // lower letter -> upper
-    T_VAL[c] = c - 87;
-    T_MULT[c] = 100;
-  }
-
-  T_TYPE[32] = 2; // space
-  T_TYPE[10] = 3; // LF
-
-  let i = 0;
-  while (i < len) {
-    if (outPos + 16 > out.length) {
-      const newBuf = Buffer.allocUnsafe(out.length * 2);
-      out.copy(newBuf, 0, 0, outPos);
-      out = newBuf;
-    }
-
-    let normLen = 0;
-    let valid = 1;
-    let cc0 = 88; // 'X'
-    let cc1 = 88; // 'X'
-    let hasLetter0 = 0;
-    let hasLetter1 = 0;
-    let rawCc0 = 88;
-    let rawCc1 = 88;
-
-    let h0_val = 0, h0_mult = 10;
-    let h1_val = 0, h1_mult = 10;
-    let h2_val = 0, h2_mult = 10;
-    let h3_val = 0, h3_mult = 10;
-
-    let acc = 0;
-
-    while (i < len) {
-      const b = input[i++];
-      const t = T_TYPE[b];
-
-      if (t === 3) { // LF
-        break;
-      }
-      if (t === 2) { // space
-        continue;
-      }
-
-      const val = T_VAL[b];
-      const mult = T_MULT[b];
-
-      if (val < 0) {
-        valid = 0;
-        normLen++;
-        if (normLen === 1) {
-          rawCc0 = 88;
-        } else if (normLen === 2) {
-          rawCc1 = 88;
-        }
-        continue;
-      }
-
-      if (normLen === 0) {
-        if (t === 1) {
-          hasLetter0 = 1;
-          rawCc0 = b >= 97 ? b - 32 : b;
-        } else {
-          rawCc0 = 88;
-        }
-        h0_val = val;
-        h0_mult = mult;
-      } else if (normLen === 1) {
-        if (t === 1) {
-          hasLetter1 = 1;
-          rawCc1 = b >= 97 ? b - 32 : b;
-        } else {
-          rawCc1 = 88;
-        }
-        h1_val = val;
-        h1_mult = mult;
-      } else if (normLen === 2) {
-        if (t !== 0) valid = 0;
-        h2_val = val;
-        h2_mult = mult;
-      } else if (normLen === 3) {
-        if (t !== 0) valid = 0;
-        h3_val = val;
-        h3_mult = mult;
-      } else if (normLen >= 4) {
-        if (normLen >= 34) {
-          valid = 0;
-        }
-        acc = acc * mult + val;
-        if (acc >= 1e7) {
-          acc %= 97;
-        }
-      }
-      normLen++;
-    }
-
-    if (normLen >= 2 && hasLetter0 && hasLetter1) {
-      cc0 = rawCc0;
-      cc1 = rawCc1;
+    if (pos < 2) {
+      if (b < 65 || b > 90) { bad = 1; c0 = 88; c1 = 88; break; }
+      if (pos === 0) { c0 = b; prefix = (b - 55) * 10000; }
+      else { c1 = b; prefix += (b - 55) * 100; }
+    } else if (pos < 4) {
+      if (b < 48 || b > 57) { bad = 1; break; }
+      prefix += (b - 48) * (pos === 2 ? 10 : 1);
     } else {
-      valid = 0;
+      if (pos > 33) { bad = 1; break; }  // a 35th character: too long
+      // Reduce rarely: rem stays exact in a double far past 1e12, and
+      // one more *100 step from <=1e12 is still below 2^53.
+      if (rem > 1000000000000) rem %= 97;
+      if (b >= 48 && b <= 57) rem = rem * 10 + (b - 48);
+      else if (b >= 65 && b <= 90) rem = rem * 100 + (b - 55);
+      else { bad = 1; break; }
     }
-
-    if (normLen < 15 || normLen > 34) {
-      valid = 0;
-    }
-
-    if (valid) {
-      acc = acc * h0_mult + h0_val;
-      if (acc >= 1e7) acc %= 97;
-      acc = acc * h1_mult + h1_val;
-      if (acc >= 1e7) acc %= 97;
-      acc = acc * h2_mult + h2_val;
-      if (acc >= 1e7) acc %= 97;
-      acc = acc * h3_mult + h3_val;
-      if (acc % 97 !== 1) {
-        valid = 0;
-      }
-    }
-
-    out[outPos++] = cc0;
-    out[outPos++] = cc1;
-    out[outPos++] = 32; // ' '
-
-    if (valid) {
-      out[outPos++] = 86; // V
-      out[outPos++] = 65; // A
-      out[outPos++] = 76; // L
-      out[outPos++] = 73; // I
-      out[outPos++] = 68; // D
-    } else {
-      out[outPos++] = 73; // I
-      out[outPos++] = 78; // N
-      out[outPos++] = 86; // V
-      out[outPos++] = 65; // A
-      out[outPos++] = 76; // L
-      out[outPos++] = 73; // I
-      out[outPos++] = 68; // D
-    }
-    out[outPos++] = 10; // LF
+    pos++;
   }
 
-  writeFileSync('/output/' + file.replace(/\.in$/, '.out'), out.subarray(0, outPos));
+  if (bad) {
+    // Answer already decided; skip to just past the next LF.
+    while (i < n && data[i] !== 10) i++;
+    if (i < n) i++;
+  }
+  if (pos < 2) { c0 = 88; c1 = 88; }
+  const valid = !bad && pos >= 15 && ((rem % 97) * 27 + prefix) % 97 === 1;
+
+  if (o + 11 > cap) {
+    while (o + 11 > cap) cap *= 2;
+    const bigger = Buffer.allocUnsafe(cap);
+    out.copy(bigger, 0, 0, o);
+    out = bigger;
+  }
+  out[o++] = c0;
+  out[o++] = c1;
+  out[o++] = 32; // space
+  if (valid) {
+    out[o++] = 86; out[o++] = 65; out[o++] = 76;  // VAL
+    out[o++] = 73; out[o++] = 68; out[o++] = 10;  // ID\n
+  } else {
+    out[o++] = 73; out[o++] = 78; out[o++] = 86;  // INV
+    out[o++] = 65; out[o++] = 76; out[o++] = 73;  // ALI
+    out[o++] = 68; out[o++] = 10;                 // D\n
+  }
+}
+
+try {
+  writeFileSync(outDir + '/' + outName, out.subarray(0, o));
+} catch (err) {
+  if (err && err.code === 'ENOENT') {
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(outDir + '/' + outName, out.subarray(0, o));
+  } else {
+    throw err;
+  }
 }
